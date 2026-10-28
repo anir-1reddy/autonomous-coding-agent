@@ -5,6 +5,8 @@ local Ollama) because they all speak the same HTTP format.
 
 What this layer adds on top of the raw SDK:
   * retry with exponential backoff on HTTP 429 / 5xx / network errors
+  * automatic model fallback: a 404 (retired model) or repeated 5xx (overloaded
+    model) moves to the next model in the configured list, for the rest of the run
   * a minimum delay between calls (gentle on free tiers)
   * token accounting across the whole run
   * secret scrubbing in every error message
@@ -28,6 +30,10 @@ from agent.config import LLMConfig
 # Status codes that are worth retrying. 4xx other than 429 are our mistake
 # (bad model name, bad request), so retrying would only waste quota.
 RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
+
+# Status codes that mean "this particular model is the problem", not the request
+# and not a temporary rate limit. After these, switch to the next model.
+MODEL_FAILURE_STATUS = {404, 410, 500, 502, 503, 504}
 
 
 class LLMError(RuntimeError):
@@ -137,8 +143,19 @@ class LLMClient:
             # We do our own retries so behaviour is the same for every provider.
             max_retries=0,
         )
+        # Index into config.models. Advances when a model is retired/overloaded.
+        self.model_index = 0
+        self.model_switches: list[dict[str, Any]] = []
         self.total_usage = Usage()
         self.call_count = 0
+
+    @property
+    def model(self) -> str:
+        """The model currently in use (the first entry unless we switched)."""
+        models = self.config.models
+        if not models:
+            return ""
+        return models[min(self.model_index, len(models) - 1)]
 
     # -- public API ---------------------------------------------------------
 
@@ -154,7 +171,6 @@ class LLMClient:
         a plain chat request (text mode).
         """
         kwargs: dict[str, Any] = {
-            "model": self.config.model,
             "messages": messages,
             "temperature": self.config.temperature,
         }
@@ -166,6 +182,8 @@ class LLMClient:
 
         completion = self._create_with_retries(**kwargs)
         reply = self._parse(completion)
+        if not reply.model:
+            reply.model = self.model  # some providers omit the field
         self.call_count += 1
         self.total_usage.add(reply.usage)
         return reply
@@ -178,7 +196,50 @@ class LLMClient:
     # -- internals ----------------------------------------------------------
 
     def _create_with_retries(self, **kwargs: Any) -> Any:
-        """Call the API, retrying transient failures with exponential backoff."""
+        """Use the current model, falling back to the next one when it fails.
+
+        Retries within one model happen in `_request_with_retries`. If that model
+        is retired (404) or still overloaded after all retries (5xx), we move on.
+        Rate limits (429) never trigger a switch: they affect every model.
+        """
+        tried: list[str] = []
+        while True:
+            model = self.model
+            tried.append(model)
+            kwargs["model"] = model
+            try:
+                return self._request_with_retries(**kwargs)
+            except LLMError as exc:
+                can_switch = (
+                    exc.status_code in MODEL_FAILURE_STATUS
+                    and self.model_index + 1 < len(self.config.models)
+                )
+                if not can_switch:
+                    if len(tried) > 1:
+                        raise LLMError(
+                            f"{exc} (models tried: {', '.join(tried)})",
+                            status_code=exc.status_code,
+                        ) from exc
+                    raise
+                self._switch_model(exc)
+
+    def _switch_model(self, exc: LLMError) -> None:
+        """Advance to the next model in the list and record why."""
+        old = self.model
+        self.model_index += 1
+        new = self.model
+        reason = str(exc)[:300]
+        self.model_switches.append(
+            {"from": old, "to": new, "status": exc.status_code, "reason": reason}
+        )
+        print(
+            f"[llm] model {old} unavailable (HTTP {exc.status_code}); "
+            f"falling back to {new}",
+            file=sys.stderr,
+        )
+
+    def _request_with_retries(self, **kwargs: Any) -> Any:
+        """Call the API for ONE model, retrying transient failures."""
         cfg = self.config
         last_error: Exception | None = None
 
@@ -301,8 +362,12 @@ if __name__ == "__main__":
 
     cfg = load_config()
     print(f"profile={cfg.profile} model={cfg.llm.model} base_url={cfg.llm.base_url}")
+    print(f"fallback chain: {' -> '.join(cfg.llm.models)}")
     llm = LLMClient(cfg.llm)
     reply = llm.chat([{"role": "user", "content": prompt}])
     print("reply:", (reply.content or "").strip())
+    print("model used:", reply.model, "| requested:", llm.model)
+    if llm.model_switches:
+        print("model switches:", llm.model_switches)
     print("usage:", reply.usage.as_dict())
     print("calls:", llm.call_count, "| run total:", llm.total_usage.as_dict())

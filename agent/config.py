@@ -39,7 +39,7 @@ class LLMConfig:
     """Everything needed to talk to one OpenAI-compatible endpoint."""
 
     base_url: str
-    model: str
+    models: tuple[str, ...]
     api_key_env: str
     temperature: float = 0.2
     max_tokens: int | None = None
@@ -49,6 +49,11 @@ class LLMConfig:
     retry_max_delay: float = 30.0
     min_call_interval: float = 1.0
     api_key_optional: bool = False
+
+    @property
+    def model(self) -> str:
+        """The primary model (first entry of the fallback list)."""
+        return self.models[0] if self.models else ""
 
     def api_key(self) -> str:
         """Read the key from the environment. Raises a helpful error if absent."""
@@ -66,6 +71,7 @@ class LLMConfig:
         """A copy that is safe to print, log, or commit (contains no secret)."""
         data = asdict(self)
         data.pop("api_key_optional", None)
+        data["models"] = list(self.models)
         return data
 
 
@@ -187,6 +193,19 @@ def _env_optional_int(name: str, default: int | None) -> int | None:
         raise ConfigError(f"{name} must be a whole number or 'none', got {raw!r}") from exc
 
 
+def _model_list(raw: Any) -> tuple[str, ...]:
+    """Normalise a model, a comma-separated string, or a list into a clean tuple.
+
+    Order is preserved and duplicates are removed, because order defines the
+    fallback priority.
+    """
+    if not raw:
+        return ()
+    items = raw.split(",") if isinstance(raw, str) else list(raw)
+    cleaned = [str(item).strip() for item in items if str(item).strip()]
+    return tuple(dict.fromkeys(cleaned))
+
+
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
@@ -243,14 +262,17 @@ def load_config(*, use_dotenv: bool = True) -> Config:
 
     # --- LLM settings ------------------------------------------------------
     llm_defaults = dict(getattr(user, "LLM", {}))
-    model = (
-        _env_str("AGENT_MODEL", "")
-        or str(getattr(user, "MODEL", None) or "")
-        or str(profile.get("model", ""))
+    # Priority: env override > config.py MODEL > profile fallback list.
+    raw_models = (
+        os.environ.get("AGENT_MODEL", "").strip()
+        or getattr(user, "MODEL", None)
+        or profile.get("models")
+        or profile.get("model")
     )
+    models = _model_list(raw_models)
     llm = LLMConfig(
         base_url=_env_str("AGENT_BASE_URL", str(profile.get("base_url", ""))),
-        model=model,
+        models=models,
         api_key_env=_env_str("AGENT_API_KEY_ENV", str(profile.get("api_key_env", ""))),
         temperature=_env_float(
             "AGENT_TEMPERATURE", float(llm_defaults.get("temperature", 0.2))
@@ -350,7 +372,7 @@ def _validate(config: Config) -> None:
     llm = config.llm
     limits = config.limits
 
-    if not llm.model:
+    if not llm.models:
         raise ConfigError("No model configured. Set MODEL in config.py or AGENT_MODEL.")
     if not llm.base_url.startswith(("http://", "https://")):
         raise ConfigError(f"base_url must start with http:// or https://: {llm.base_url!r}")

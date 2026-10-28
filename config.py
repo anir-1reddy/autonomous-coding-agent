@@ -13,40 +13,46 @@ ACTIVE_PROFILE = "gemini"
 
 # Add or edit profiles freely. "api_key_optional" is for local servers (Ollama)
 # that ignore the key but still require the client to send one.
+#
+# "models" is an ORDERED fallback list. The agent uses the first one and switches
+# to the next automatically if the provider answers 404 (model retired) or keeps
+# answering 5xx (model overloaded). Each step logs which model was actually used.
 PROFILES = {
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         # Verified working on this account. Google retires model names often;
         # `python -m agent.llm` is the two-second way to check a name.
-        # Working alternatives seen: gemini-flash-lite-latest, gemini-3.5-flash.
-        # Overloaded at times: gemini-flash-latest, gemini-3.8-flash (HTTP 503).
-        "model": "gemini-3.5-flash",
+        "models": ["gemini-3.5-flash", "gemini-flash-lite-latest"],
         "api_key_env": "GEMINI_API_KEY",
     },
     "groq": {
         "base_url": "https://api.groq.com/openai/v1",
-        "model": "llama-3.3-70b-versatile",
+        "models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
         "api_key_env": "GROQ_API_KEY",
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "meta-llama/llama-3.3-70b-instruct",
+        "models": [
+            "meta-llama/llama-3.3-70b-instruct",
+            "google/gemini-2.0-flash-001",
+        ],
         "api_key_env": "OPENROUTER_API_KEY",
     },
     "nvidia": {
         "base_url": "https://integrate.api.nvidia.com/v1",
-        "model": "meta/llama-3.3-70b-instruct",
+        "models": ["meta/llama-3.3-70b-instruct"],
         "api_key_env": "NVIDIA_API_KEY",
     },
     "ollama": {
         "base_url": "http://localhost:11434/v1",
-        "model": "qwen2.5-coder:7b",
+        "models": ["qwen2.5-coder:7b"],
         "api_key_env": "OLLAMA_API_KEY",
         "api_key_optional": True,
     },
 }
 
-# Optional model override (None = use the profile's model).
+# Optional model override (None = use the profile's fallback list).
+# A string or a comma-separated string also works, e.g. "gemini-3.5-flash,gemini-flash-lite-latest".
 MODEL = None
 
 # LLM client behaviour.
