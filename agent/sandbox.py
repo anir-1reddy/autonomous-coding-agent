@@ -127,7 +127,12 @@ class Sandbox:
         self._wait_until_running()
         self._assert_workspace_writable()
 
-    def exec(self, command: str, timeout: float | None = None) -> ExecResult:
+    def exec(
+        self,
+        command: str,
+        timeout: float | None = None,
+        input: str | None = None,
+    ) -> ExecResult:
         """Run one shell command inside the container and capture its output.
 
         Two timeouts protect us:
@@ -139,26 +144,31 @@ class Sandbox:
             raise SandboxError("Sandbox is not running. Call start() first.")
 
         limit = 30.0 if timeout is None else float(timeout)
-        result = self._run_command(command, limit)
+        result = self._run_command(command, limit, input=input)
 
         # 125 = Docker could not start the command at all (typical after a fork
         # bomb filled the pid table). Nothing ran, so it is safe to restart the
         # container and run the command once more.
         if result.exit_code == 125:
-            return self._restart_and_rerun(command, limit, result)
+            return self._restart_and_rerun(command, limit, result, input=input)
         # 124/137 = our `timeout` fired or the process was killed. The container is
         # usually fine; only restart if it truly cannot start new processes.
         if result.exit_code in (124, 137) and not self._is_healthy():
             return self._restart_and_note(result)
         return result
 
-    def _run_command(self, command: str, limit: float) -> ExecResult:
+    def _run_command(
+        self, command: str, limit: float, input: str | None = None
+    ) -> ExecResult:
         """The raw docker exec call, with timing and output truncation."""
         started = time.monotonic()
         inner = ["timeout", "--kill-after=2", f"{limit:g}", "bash", "-c", command]
+        exec_flags = ["exec", "-i", self.name] if input is not None else ["exec", self.name]
         try:
             proc = self._docker(
-                ["exec", self.name, *inner], timeout=limit + HOST_GRACE_SECONDS
+                [*exec_flags, *inner],
+                input=input,
+                timeout=limit + HOST_GRACE_SECONDS,
             )
         except subprocess.TimeoutExpired:
             elapsed = round(time.monotonic() - started, 3)
@@ -237,11 +247,18 @@ class Sandbox:
             "infinity",
         ]
 
-    def _docker(self, args: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
+    def _docker(
+        self,
+        args: list[str],
+        timeout: float = 60,
+        input: str | None = None,
+    ) -> subprocess.CompletedProcess:
         """Run the docker CLI on the host (never agent-generated code)."""
         try:
             return subprocess.run(
                 [self.docker, *args],
+                input=input,
+                stdin=subprocess.DEVNULL if input is None else None,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -331,23 +348,25 @@ class Sandbox:
         """Restart a wedged container and explain it to the model."""
         self._restart_container()
         note = (
-            "[sandbox] The container was restarted because the previous command "
-            "left it unable to start processes (resource limit hit). "
-            "Your files in /workspace are unchanged; re-run the command if needed."
+            "[sandbox was restarted, only /workspace files persist. "
+            "Re-run your command if needed.]"
         )
         return result._replace(output=f"{result.output}\n\n{note}".strip())
 
     def _restart_and_rerun(
-        self, command: str, limit: float, previous: ExecResult
+        self,
+        command: str,
+        limit: float,
+        previous: ExecResult,
+        input: str | None = None,
     ) -> ExecResult:
         """Restart after docker exec failed to start, then run the command once."""
         self._restart_container()
         note = (
-            "[sandbox] The container was restarted because it could not start new "
-            "processes (resource limit hit). Your files are unchanged. "
-            "The command was re-run automatically."
+            "[sandbox was restarted, only /workspace files persist. "
+            "The command was re-run automatically.]"
         )
-        retry = self._run_command(command, limit)
+        retry = self._run_command(command, limit, input=input)
         return retry._replace(output=f"{note}\n\n{retry.output}".strip())
 
     def _remove_container(self) -> None:
