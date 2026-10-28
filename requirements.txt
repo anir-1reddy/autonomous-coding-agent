@@ -1,0 +1,9 @@
+# Runtime dependencies (kept intentionally small).
+openai>=1.40,<4          # client library for any OpenAI-compatible endpoint
+python-dotenv>=1.0       # loads .env into the environment (never commits secrets)
+
+# Development / testing.
+pytest>=8
+
+# Optional: pretty console output. The code works without it.
+rich>=13

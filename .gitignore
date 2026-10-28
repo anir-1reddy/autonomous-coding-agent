@@ -1,0 +1,27 @@
+# --- Secrets ---------------------------------------------------------------
+# A real .env must never be committed. .env.example (with fake values) is.
+.env
+.env.*
+!.env.example
+
+# --- Generated / runtime data ---------------------------------------------
+# Keep the folders in git, ignore their contents.
+workspace/*
+!workspace/.gitkeep
+runs/*
+!runs/.gitkeep
+
+# --- Python ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# --- Editors / OS ----------------------------------------------------------
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
