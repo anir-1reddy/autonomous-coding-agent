@@ -101,7 +101,7 @@ def test_logger_basic_roundtrip() -> None:
         loaded = load_run(path)
         assert loaded is not None
         assert loaded["final_status"] == "success"
-        assert loaded["total_steps"] == 1
+        assert loaded["totals"]["steps"] == 1
         assert loaded["steps"][0]["tool_name"] == "write_file"
     finally:
         os.chdir(old)
@@ -136,7 +136,7 @@ def test_logger_redact_step_args() -> None:
         with open(path) as f:
             data = json.load(f)
         # The args should be redacted
-        assert data["steps"][0]["tool_args"]["content"] == "[REDACTED]"
+            assert data["steps"][0]["tool_args"]["content"] == "API_KEY=[REDACTED]"
     finally:
         os.chdir(old)
 
