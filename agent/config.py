@@ -88,6 +88,25 @@ class LimitsConfig:
     repeat_failure_limit: int = 3
     verify_timeout: float = 120.0
 
+    def __post_init__(self) -> None:
+        """Validate limits on construction."""
+        if self.max_steps < 1:
+            raise ConfigError("max_steps must be at least 1")
+        if self.max_seconds <= 0:
+            raise ConfigError("max_seconds must be positive")
+        if self.token_budget < 1_000:
+            raise ConfigError("token_budget must be at least 1000")
+        if self.exec_timeout <= 0:
+            raise ConfigError("exec_timeout must be positive")
+        if self.verify_timeout <= 0:
+            raise ConfigError("verify_timeout must be positive")
+        if self.output_limit < 200:
+            raise ConfigError("output_limit must be at least 200")
+        if self.max_history_chars < 4_000:
+            raise ConfigError("max_history_chars must be at least 4000")
+        if self.repeat_failure_limit < 2:
+            raise ConfigError("repeat_failure_limit must be at least 2")
+
 
 @dataclass(frozen=True)
 class SandboxConfig:

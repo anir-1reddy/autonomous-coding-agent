@@ -1,261 +1,333 @@
-﻿"""
-The main agent loop.
+﻿"""The agent loop: think -> act in the sandbox -> observe -> verify.
 
-Flow each step:
-1. Call the LLM with the current messages and available tools
-2. Execute any tool calls inside the sandbox
-3. Append the model reply and observations to messages
-4. Check loop detection, budgets, and verification gate
-5. Repeat until a terminal status is reached
+One iteration:
+  1. ask the LLM for the next action (native tool call, or a ```bash block in
+     text mode, for models with unreliable function calling)
+  2. run the tool INSIDE the Docker sandbox
+  3. append the real output to the conversation
+  4. when the model calls finish(), run an independent verification command
+     IN THE SAME SANDBOX; only a passing check means success
+  5. stop on success, a budget, a repeating failure, or an LLM error
 
-Terminal statuses: success | failed | max_steps | stuck | budget | error
+Statuses: success | max_steps | stuck | budget | error
+(The CLI adds "interrupted" for Ctrl+C in phase 5.)
 """
 
-import json
-import time
-import signal
-import sys
-from typing import Any, Optional
+from __future__ import annotations
 
-from agent.config import load_config
-from agent.sandbox import Sandbox, FinishedSignal, PathError
-from agent.tools import (
-    execute_tool,
-    TOOL_FUNCTIONS,
-    TOOL_NAMES,
-    finish,
-    is_safe_path,
-    resolve_path,
-    apply_str_replace,
-    check_file_size,
-    truncate_output,
+import json
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from agent.config import LimitsConfig, load_config
+from agent.llm import LLMClient, LLMError, LLMReply
+from agent.prompts import SYSTEM_PROMPT, TEXT_MODE_PROMPT
+from agent.sandbox import Sandbox
+from agent.tool_schemas import OPENAI_TOOLS
+from agent.tools import Tools
+
+# One fenced code block, with or without a language tag.
+_BASH_BLOCK = re.compile(r"```(?:bash|sh)?[ \t]*\r?\n(.*?)```", re.DOTALL)
+_EXIT_CODE = re.compile(r"^exit_code=(\d+)", re.MULTILINE)
+
+_LOOP_HINT = (
+    "You have repeated the same failing action ({name}) three times in a row. "
+    "Stop and try a different approach: read the error carefully, inspect the "
+    "file, or change the command."
 )
-from agent.prompts import __doc__ as SYSTEM_PROMPT
 
 
 def run_agent(
     sandbox: Sandbox,
     task: str,
     *,
-    max_steps: int = 20,
-    check_cmd: Optional[str] = None,
+    max_steps: int | None = None,
+    check_cmd: str | None = None,
     text_mode: bool = False,
-    repo_path: Optional[str] = None,
+    repo_path: str | None = None,
+    limits: LimitsConfig | None = None,
+    llm_client: LLMClient | None = None,
 ) -> str:
+    """Run the agent until it is verified, or a budget/loop limit is hit.
+
+    Args:
+        sandbox: an already-started sandbox; the caller owns start/stop.
+        task: the task in plain English.
+        max_steps: overrides limits.max_steps.
+        check_cmd: verification command (default "pytest -q").
+        text_mode: parse one ```bash block per turn instead of native tool calls.
+        repo_path: local folder copied into the run workspace before starting.
+        limits: budgets; defaults to the validated project config.
+        llm_client: injectable client (tests use a scripted fake).
+
+    Returns:
+        Final status string. Verification is the only path to "success".
     """
-    Run the agent loop until the task is complete or a budget is exhausted.
+    if llm_client is None:
+        config = load_config()
+        llm_client = LLMClient(config.llm)
+        limits = limits or config.limits
+    limits = limits or LimitsConfig()
 
-    Returns the final status string.
-    """
-    # Handle sandbox restart note globally
-    restart_note = ""
+    steps_limit = max_steps if max_steps is not None else limits.max_steps
+    verify_cmd = check_cmd or "pytest -q"
 
-    # Setup signal handler for clean container destruction
-    def cleanup(signum=None, frame=None):
-        try:
-            sandbox.stop()
-        except Exception:
-            pass
-        sys.exit(0)
-    signal.signal(signal.SIGINT, cleanup)
-    signal.signal(signal.SIGTERM, cleanup)
-
-    # If a repo path is given, copy it into the sandbox workspace
     if repo_path:
-        print(f"Copying project from {repo_path} into workspace...")
-        # Copy all files from the local repo into /workspace in the sandbox
-        script = (
-            "import os, shutil\n"
-            f"src = {repo_path!r}\n"
-            f"dst = {('/workspace' + os.path.sep + '__repo')!r}\n"
-            "if os.path.exists(dst):\n"
-            "    shutil.rmtree(dst)\n"
-            "shutil.copytree(src, dst)\n"
-            "print(f'Copied repo to {dst}')\n"
-        )
-        sandbox.exec(script, timeout=30.0)
+        try:
+            _copy_repo(Path(repo_path), sandbox.workspace)
+        except (OSError, ValueError) as exc:
+            print(f"[agent] could not copy repo: {exc}", file=sys.stderr)
+            return "error"
 
-    # Initialize context: system prompt + task
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+    tools = Tools(sandbox, output_limit=limits.output_limit)
+    system_prompt = TEXT_MODE_PROMPT if text_mode else SYSTEM_PROMPT
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": f"Task: {task}"},
     ]
 
-    # Loop detection: count consecutive failures for same tool+args
-    failure_counts: dict[str, int] = {}
+    started = time.monotonic()
+    last_failure_key: str | None = None
+    failure_streak = 0
 
-    # History trimming threshold
-    max_history_chars = 60_000
-
-    # Wall-clock and token tracking
-    start_time = time.time()
-    max_wall_seconds = 600.0  # 10 minutes default
-    token_usage = 0
-
-    for step in range(1, max_steps + 1):
-        elapsed = time.time() - start_time
-        if elapsed > max_wall_seconds:
+    for step in range(1, steps_limit + 1):
+        # --- budgets -------------------------------------------------------
+        if time.monotonic() - started > limits.max_seconds:
+            print("[agent] wall-clock budget exhausted", file=sys.stderr)
+            return "budget"
+        if llm_client.total_usage.total_tokens > limits.token_budget:
+            print("[agent] token budget exhausted", file=sys.stderr)
             return "budget"
 
-        # === 1. Call the LLM ===
+        # --- 1. think ------------------------------------------------------
         try:
-            from openai import OpenAI
-
-            cfg = load_config()
-            client = OpenAI(
-                api_key=os.environ.get(cfg.llm.api_key_env, ""),
-                base_url=cfg.llm.base_url,
+            reply = llm_client.chat(
+                messages,
+                tools=None if text_mode else OPENAI_TOOLS,
             )
+        except LLMError as exc:
+            print(f"[agent] LLM error: {exc}", file=sys.stderr)
+            return "error"
 
-            # Build tool schemas from our tool definitions
-            tool_schemas = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "description": desc,
-                        "parameters": schema["function"]["parameters"],
-                    },
-                }
-                for name, desc, schema in [
-                    ("run_bash", "Run a bash command", TOOL_SCHEMAS[0]),
-                    ("read_file", "Read a file", TOOL_SCHEMAS[1]),
-                    ("write_file", "Write a file", TOOL_SCHEMAS[2]),
-                    ("str_replace", "Replace text in a file", TOOL_SCHEMAS[3]),
-                    ("list_dir", "List a directory", TOOL_SCHEMAS[4]),
-                    ("run_tests", "Run tests", TOOL_SCHEMAS[5]),
-                    ("finish", "Finish the task", TOOL_SCHEMAS[6]),
-                ]
-            ]
+        actions = _actions_from_reply(reply, text_mode, messages)
+        if not actions:
+            continue  # the helper already nudged the model to use a tool
 
-            reply = client.chat.completions.create(
-                model=cfg.llm.model,
-                messages=messages,
-                tools=tool_schemas,
-                tool_choice="auto",
-                temperature=cfg.llm.temperature,
-            )
-        except Exception as e:
-            return f"error: LLM call failed: {e}"
+        # --- 2. act --------------------------------------------------------
+        observations: list[tuple[dict[str, Any], str]] = []
+        finish_requested = False
+        for action in actions:
+            output = tools.execute(action["name"], action["arguments"])
+            observations.append((action, output))
+            if action["name"] == "finish":
+                finish_requested = True
 
-        # Parse the reply
-        msg_content = reply.choices[0].message.content or ""
-        tool_calls = getattr(reply.choices[0].message, "tool_calls", None) or []
+        # --- 3. observe ----------------------------------------------------
+        for action, output in observations:
+            messages.append(_observation_message(action, output, text_mode))
 
-        # === 2. Handle finish() call ===
-        if any(t.name == "finish" for t in tool_calls):
-            # Extract the summary
-            for tc in tool_calls:
-                if tc.name == "finish":
-                    args = {}
-                    try:
-                        args = json.loads(tc.arguments)
-                    except json.JSONDecodeError:
-                        pass
-                    summary = args.get("summary", "")
-                    # Run verification
-                    verification_cmd = check_cmd or "pytest -q"
-                    print(f"\n=== Verification: running '{verification_cmd}' ===")
-                    with Sandbox(sandbox.config) as ver_sb:
-                        ver_out = ver_sb.exec(verification_cmd, timeout=120.0)
-                    if ver_out.exit_code == 0:
-                        print(f"=== Verification PASSED: {summary} ===")
-                        return "success"
-                    else:
-                        print(f"=== Verification FAILED ===")
-                        print(f"Failure output: {ver_out.output}")
-                        # Feed the failure back to the model
-                        messages.append({
-                            "role": "tool",
-                            "content": f"Verification failed:\n{ver_out.output}",
-                            "tool_call_id": tc.id,
-                        })
-                        # Start next iteration with a hint to try differently
-                        messages.append({
+        # --- 4. repeating-failure detection --------------------------------
+        for action, output in observations:
+            if _is_failure(output):
+                key = _action_key(action)
+                failure_streak = (
+                    failure_streak + 1 if key == last_failure_key else 1
+                )
+                last_failure_key = key
+                if failure_streak > limits.repeat_failure_limit:
+                    print("[agent] stuck: same failure repeated", file=sys.stderr)
+                    return "stuck"
+                if failure_streak == limits.repeat_failure_limit:
+                    messages.append(
+                        {
                             "role": "user",
-                            "content": "The verification check failed. Try a different approach while keeping working files intact.",
-                        })
-                        continue
-
-        # === 3. Execute tool calls ===
-        observations = []
-        for tc in tool_calls:
-            name = tc.name
-            args = json.loads(tc.arguments) if tc.arguments else {}
-
-            if name not in TOOL_FUNCTIONS:
-                obs = f"ERROR: unknown tool {name}"
-                observations.append((name, obs))
-                continue
-
-            # Execute the tool
-            try:
-                result = TOOL_FUNCTIONS[name](sandbox, **args)
-            except Exception as e:
-                result = f"ERROR: {name} raised {e}"
-
-            # Check for sandbox restart
-            if "sandbox was restarted" in result:
-                restart_note = "\n[sandbox was restarted, only /workspace files persist.]"
-
-            # Format observation
-            if text_mode:
-                # In text mode, we just include the raw result
-                obs = f"{result}{restart_note}"
+                            "content": _LOOP_HINT.format(name=action["name"]),
+                        }
+                    )
             else:
-                obs = f"exit_code={result.split(chr(10))[0] if '\n' in result else result}\n{result}\n"
-                # Truncate long observations
-                if len(obs) > 4000:
-                    obs, _ = truncate_output(obs, 4000)
-                    obs = obs + "[truncated]"
-            observations.append((name, obs))
+                last_failure_key, failure_streak = None, 0
 
-            # Loop detection: track failing tool+args
-            key = f"{name}:{json.dumps(args, sort_keys=True)}"
-            failure_counts[key] = failure_counts.get(key, 0) + 1
-            if failure_counts[key] >= 3:
-                # Inject hint to the model
-                hint = f"\n--- Loop detection: you've tried '{name}' with those args 3 times in a row.\n    Please try a different approach."---
-                messages.append({
+        # --- 5. verification gate ------------------------------------------
+        if finish_requested:
+            passed, output = _verify(sandbox, verify_cmd, limits.verify_timeout)
+            if passed:
+                return "success"
+            messages.append(
+                {
                     "role": "user",
-                    "content": hint,
-                })
-                # Reset the counter so we don't immediately stop again
-                failure_counts[key] = 0
+                    "content": (
+                        f"Verification failed: `{verify_cmd}` did not pass. "
+                        f"Fix the problem and call finish again.\n\n{output}"
+                    ),
+                }
+            )
 
-        # === 4. Append model reply and observations to messages ===
-        # Build the observation block
-        obs_blocks = []
-        for name, obs in observations:
-            obs_blocks.append(f"\nTool '{name}' output:\n{obs}")
+        # --- 6. keep the context bounded -----------------------------------
+        messages = _trim_history(messages, limits.max_history_chars)
 
-        # Append the model's reply
-        msg = {"role": "assistant", "content": msg_content}
-        messages.append(msg)
-
-        # Append observations
-        for name, obs in observations:
-            messages.append({
-                "role": "tool",
-                "content": obs_blocks.pop(0) if obs_blocks else obs,
-            })
-
-        # Check context size and trim if needed
-        total_history = "\n".join(
-            f"{m['role']}: {m['content']}" for m in messages[-20:]
-        )
-        if len(total_history.encode('utf-8')) > max_history_chars:
-            # Keep system prompt, task, and latest steps; drop oldest observations
-            # Rebuild messages keeping only essential parts
-            sys_prompt_msg = messages[0]
-            task_msg = messages[1]
-            # Keep last few messages
-            messages = [sys_prompt_msg, task_msg] + messages[-10:]
-
-    # Exceeded max_steps
     return "max_steps"
 
 
-def finish(summary: str = "") -> str:
-    """Signal that the agent has finished building something."""
-    return f"FINISHED: {summary}"
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _actions_from_reply(
+    reply: LLMReply,
+    text_mode: bool,
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalise one model turn into tool actions, appending the assistant turn.
+
+    Text mode: one fenced bash block per turn. Native mode: reply.tool_calls.
+    Returns an empty list (and nudges the model) when nothing actionable came back.
+    """
+    if text_mode:
+        messages.append({"role": "assistant", "content": reply.content or ""})
+        action = _text_action(reply)
+        if action is None:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "Reply with exactly one ```bash block and nothing else.",
+                }
+            )
+            return []
+        name, arguments = action
+        return [{"name": name, "arguments": arguments, "call_id": None}]
+
+    messages.append(reply.as_assistant_message())
+    if not reply.tool_calls:
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "You did not call a tool. Call one of the available tools "
+                    "(run_bash, read_file, write_file, str_replace, list_dir, "
+                    "run_tests, finish)."
+                ),
+            }
+        )
+        return []
+    return [
+        {"name": call.name, "arguments": call.arguments, "call_id": call.id}
+        for call in reply.tool_calls
+    ]
+
+
+def _text_action(reply: LLMReply) -> tuple[str, dict[str, Any]] | None:
+    """Extract the single bash block from a text-mode reply."""
+    match = _BASH_BLOCK.search(reply.content or "")
+    if not match:
+        return None
+    command = match.group(1).strip()
+    if not command:
+        return None
+    if "TASK_COMPLETE" in command:
+        return "finish", {"summary": "Task complete (text mode)."}
+    return "run_bash", {"command": command}
+
+
+def _observation_message(
+    action: dict[str, Any], output: str, text_mode: bool
+) -> dict[str, Any]:
+    """Tool results go back as a `tool` message with the matching call id."""
+    if text_mode or not action.get("call_id"):
+        return {"role": "user", "content": f"Output:\n{output}"}
+    return {
+        "role": "tool",
+        "tool_call_id": action["call_id"],
+        "content": output,
+    }
+
+
+def _action_key(action: dict[str, Any]) -> str:
+    """Stable key for 'same tool + same arguments'."""
+    arguments = action.get("arguments")
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments or "{}")
+        except json.JSONDecodeError:
+            pass
+    return f"{action.get('name')}:{json.dumps(arguments, sort_keys=True, default=str)}"
+
+
+def _is_failure(output: str) -> bool:
+    """Did this observation represent a failed action?"""
+    if output.startswith("ERROR"):
+        return True
+    match = _EXIT_CODE.match(output)
+    if match:
+        return int(match.group(1)) != 0
+    return output.startswith("FAILED") or "\nFAILED" in output
+
+
+def _verify(sandbox: Sandbox, command: str, timeout: float) -> tuple[bool, str]:
+    """Run the independent check inside the SAME sandbox."""
+    print(f"\n=== Verification: {command} ===")
+    result = sandbox.exec(command, timeout=timeout)
+    print(result.output)
+    passed = result.exit_code == 0
+    print(f"=== Verification {'PASSED' if passed else 'FAILED'} ===")
+    return passed, result.output
+
+
+def _trim_history(
+    messages: list[dict[str, Any]], max_chars: int
+) -> list[dict[str, Any]]:
+    """Drop the oldest turns when the conversation grows too large.
+
+    Keeps the system prompt and the task, drops from the middle, and never
+    starts the kept tail with a tool result (that would be invalid without the
+    assistant message that requested it).
+    """
+    if _history_chars(messages) <= max_chars:
+        return messages
+
+    note_text = "[older conversation was trimmed to save context]"
+    head = messages[:2]
+    tail = [m for m in messages[2:] if m.get("content") != note_text]
+    while tail and _history_chars(head + tail) > max_chars and len(tail) > 4:
+        tail.pop(0)
+    while tail and (
+        tail[0].get("role") == "tool"
+        or (tail[0].get("role") == "assistant" and tail[0].get("tool_calls"))
+    ):
+        # A tool result without its requesting assistant message is invalid,
+        # and an assistant tool call without its result is invalid too, so drop
+        # both until the tail starts on a self-contained message.
+        tail.pop(0)
+    note = {"role": "user", "content": note_text}
+    return head + [note] + tail
+
+
+def _history_chars(messages: list[dict[str, Any]]) -> int:
+    """Rough size of the conversation in characters."""
+    return sum(len(str(message.get("content") or "")) for message in messages)
+
+
+def _copy_repo(source: Path, destination: Path) -> None:
+    """Copy a local project into the run workspace (the original is never mounted).
+
+    Symlinks are copied as symlinks, so a link inside the project cannot make
+    the container read an arbitrary host file.
+    """
+    source = source.resolve()
+    destination = destination.resolve()
+    if not source.is_dir():
+        raise ValueError(f"not a directory: {source}")
+    if source == destination:
+        raise ValueError("refusing to copy a directory onto itself")
+    destination.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        source,
+        destination,
+        dirs_exist_ok=True,
+        symlinks=True,
+        ignore=shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache"),
+    )
