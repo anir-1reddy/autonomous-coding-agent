@@ -159,10 +159,16 @@ def test_max_steps_stops_the_loop() -> None:
 
 def test_wall_clock_budget_stops_before_any_llm_call() -> None:
     llm = FakeLLM([])
+    lim = limits()
+    # LimitsConfig validates on construction, so mutate after creating a valid one.
+    object.__setattr__(lim, "max_seconds", -1.0)
 
     status = run_agent(
-        sandbox=FakeSandbox(), task="t", limits=limits(max_seconds=-1.0), llm_client=llm
+        sandbox=FakeSandbox(), task="t", limits=lim, llm_client=llm
     )
+
+    assert status == "budget"
+    assert llm.calls == []
 
     assert status == "budget"
     assert llm.calls == []
@@ -355,3 +361,88 @@ def test_llm_error_returns_error_status() -> None:
     status = run_agent(sandbox=FakeSandbox(), task="t", limits=limits(max_steps=3), llm_client=llm)
 
     assert status == "error"
+
+
+# ---------------------------------------------------------------------------
+# Hidden tests (benchmark hook)
+# ---------------------------------------------------------------------------
+
+
+def _spy_sandbox(tmp_path: Path, responses: dict[str, object], seen: list[bool]):
+    """FakeSandbox that records whether the hidden test existed during exec()."""
+
+    class SpySandbox(FakeSandbox):
+        def exec(self, command, timeout=None, input=None):
+            seen.append((Path(self.workspace) / "test_hidden.py").exists())
+            return super().exec(command, timeout=timeout, input=input)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    return SpySandbox(workspace=workspace, responses=responses), workspace
+
+
+def test_hidden_tests_are_visible_during_check_and_removed_after(tmp_path: Path) -> None:
+    hidden_dir = tmp_path / "tests_hidden"
+    hidden_dir.mkdir()
+    (hidden_dir / "test_hidden.py").write_text(
+        "from solution import fizzbuzz\n\ndef test_x():\n    assert fizzbuzz(1) == ['1']\n",
+        encoding="utf-8",
+    )
+    seen: list[bool] = []
+    sandbox, workspace = _spy_sandbox(
+        tmp_path, {"pytest -q": ExecResult(0, "1 passed")}, seen
+    )
+
+    status = run_agent(
+        sandbox,
+        "t",
+        check_cmd="pytest -q",
+        hidden_tests_dir=str(hidden_dir),
+        limits=limits(max_steps=3),
+        llm_client=FakeLLM([finish()]),
+    )
+
+    assert status == "success"
+    assert seen == [True], "hidden tests must be in /workspace when pytest runs"
+    assert not (workspace / "test_hidden.py").exists(), "removed after the check"
+
+
+def test_hidden_tests_are_removed_even_when_the_check_fails(tmp_path: Path) -> None:
+    hidden_dir = tmp_path / "tests_hidden"
+    hidden_dir.mkdir()
+    (hidden_dir / "test_hidden.py").write_text("def test_x():\n    assert False\n", encoding="utf-8")
+    seen: list[bool] = []
+    sandbox, workspace = _spy_sandbox(
+        tmp_path,
+        {"pytest -q": [ExecResult(1, "1 failed"), ExecResult(0, "passed")]},
+        seen,
+    )
+
+    status = run_agent(
+        sandbox,
+        "t",
+        check_cmd="pytest -q",
+        hidden_tests_dir=str(hidden_dir),
+        limits=limits(max_steps=4),
+        llm_client=FakeLLM([finish(), finish()]),
+    )
+
+    assert status == "success"
+    assert seen == [True, True], "staged again for the second verification"
+    assert not (workspace / "test_hidden.py").exists(), "no hidden tests left behind"
+
+
+def test_missing_hidden_tests_dir_fails_before_calling_the_llm(tmp_path: Path) -> None:
+    llm = FakeLLM([])
+
+    status = run_agent(
+        FakeSandbox(),
+        "t",
+        hidden_tests_dir=str(tmp_path / "does-not-exist"),
+        limits=limits(max_steps=3),
+        llm_client=llm,
+    )
+
+    assert status == "error"
+    assert llm.calls == []
+    assert not (tmp_path / "does-not-exist").exists()

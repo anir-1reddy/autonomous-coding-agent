@@ -10,6 +10,8 @@ workspace/*
 !workspace/.gitkeep
 runs/*
 !runs/.gitkeep
+results/*
+!results/final.md
 
 # --- Python ----------------------------------------------------------------
 __pycache__/

@@ -1,0 +1,6 @@
+{
+  "id": "04",
+  "difficulty": "easy",
+  "check": "pytest -q",
+  "max_steps": 12
+}

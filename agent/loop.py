@@ -49,6 +49,7 @@ def run_agent(
     check_cmd: str | None = None,
     text_mode: bool = False,
     repo_path: str | None = None,
+    hidden_tests_dir: str | None = None,
     limits: LimitsConfig | None = None,
     llm_client: LLMClient | None = None,
 ) -> str:
@@ -61,6 +62,8 @@ def run_agent(
         check_cmd: verification command (default "pytest -q").
         text_mode: parse one ```bash block per turn instead of native tool calls.
         repo_path: local folder copied into the run workspace before starting.
+        hidden_tests_dir: task's tests_hidden/ folder; staged into the sandbox
+            only for the verification command, then removed again.
         limits: budgets; defaults to the validated project config.
         llm_client: injectable client (tests use a scripted fake).
 
@@ -81,6 +84,12 @@ def run_agent(
             _copy_repo(Path(repo_path), sandbox.workspace)
         except (OSError, ValueError) as exc:
             print(f"[agent] could not copy repo: {exc}", file=sys.stderr)
+            return "error"
+
+    if hidden_tests_dir:
+        hidden = Path(hidden_tests_dir)
+        if not hidden.is_dir() or not any(hidden.glob("*.py")):
+            print(f"[agent] no hidden tests found in {hidden}", file=sys.stderr)
             return "error"
 
     tools = Tools(sandbox, output_limit=limits.output_limit)
@@ -153,7 +162,9 @@ def run_agent(
 
         # --- 5. verification gate ------------------------------------------
         if finish_requested:
-            passed, output = _verify(sandbox, verify_cmd, limits.verify_timeout)
+            passed, output = _verify(
+                sandbox, verify_cmd, limits.verify_timeout, hidden_tests_dir
+            )
             if passed:
                 return "success"
             messages.append(
@@ -267,14 +278,49 @@ def _is_failure(output: str) -> bool:
     return output.startswith("FAILED") or "\nFAILED" in output
 
 
-def _verify(sandbox: Sandbox, command: str, timeout: float) -> tuple[bool, str]:
-    """Run the independent check inside the SAME sandbox."""
+def _verify(
+    sandbox: Sandbox,
+    command: str,
+    timeout: float,
+    hidden_tests_dir: str | None = None,
+) -> tuple[bool, str]:
+    """Run the independent check inside the SAME sandbox.
+
+    Hidden tests are copied into the workspace just before the command runs and
+    removed afterwards in a `finally`, so a failed check never leaves them
+    readable for the agent's next step.
+    """
+    staged = _stage_hidden_tests(sandbox, hidden_tests_dir)
     print(f"\n=== Verification: {command} ===")
-    result = sandbox.exec(command, timeout=timeout)
-    print(result.output)
-    passed = result.exit_code == 0
+    try:
+        result = sandbox.exec(command, timeout=timeout)
+        print(result.output)
+        passed = result.exit_code == 0
+    finally:
+        for path in staged:
+            try:
+                path.unlink()
+            except OSError:
+                pass
     print(f"=== Verification {'PASSED' if passed else 'FAILED'} ===")
     return passed, result.output
+
+
+def _stage_hidden_tests(
+    sandbox: Sandbox, hidden_tests_dir: str | None
+) -> list[Path]:
+    """Copy hidden test files onto the workspace mount; return host paths."""
+    if not hidden_tests_dir:
+        return []
+    source = Path(hidden_tests_dir)
+    staged: list[Path] = []
+    for test_file in sorted(source.glob("*.py")):
+        if not test_file.is_file():
+            continue
+        target = Path(sandbox.workspace) / test_file.name
+        shutil.copyfile(test_file, target)
+        staged.append(target)
+    return staged
 
 
 def _trim_history(
