@@ -1,7 +1,10 @@
 # Runtime dependencies (kept intentionally small).
 openai>=1.40,<4          # client library for any OpenAI-compatible endpoint
 python-dotenv>=1.0       # loads .env into the environment (never commits secrets)
-
+# Web UI dependencies.
+fastapi>=0.100.0          # web framework
+uvicorn[standard]>=0.27.0 # ASGI server
+httpx>=0.27.0             # HTTP client for tests
 # Development / testing.
 pytest>=8
 
