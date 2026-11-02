@@ -9,7 +9,7 @@ Priority of settings (highest wins):
 """
 
 # Which profile to use. Must be a key of PROFILES below.
-ACTIVE_PROFILE = "gemini"
+ACTIVE_PROFILE = "ollama"
 
 # Add or edit profiles freely. "api_key_optional" is for local servers (Ollama)
 # that ignore the key but still require the client to send one.
@@ -48,6 +48,11 @@ PROFILES = {
         "models": ["qwen2.5-coder:7b"],
         "api_key_env": "OLLAMA_API_KEY",
         "api_key_optional": True,
+        "text_mode": True,
+        "limits": {"max_seconds": 1800.0, "max_history_chars": 24000},
+        "request_timeout": 300.0,
+        "max_retries": 0,
+        "min_call_interval": 0.0,
     },
 }
 

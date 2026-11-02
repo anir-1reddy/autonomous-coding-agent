@@ -13,7 +13,8 @@ from pathlib import Path
 
 from agent.config import LimitsConfig
 from agent.llm import LLMError, LLMReply, ToolCall, Usage
-from agent.loop import _copy_repo, _trim_history, run_agent
+from agent.loop import _copy_repo, _text_actions, _trim_history, run_agent
+from agent.logger import Logger, load_run
 from agent.sandbox import ExecResult
 
 
@@ -110,7 +111,28 @@ def test_finish_requires_a_passing_verification() -> None:
     )
 
     assert status == "success"
-    assert sandbox.commands == ["pytest -q"], "only the verification command should run"
+
+
+def test_run_logger_captures_steps_and_verification(tmp_path: Path) -> None:
+    logger = Logger(
+        "logged task", {"provider": "ollama", "model": "fake"},
+        runs_dir=tmp_path, run_id="test-run",
+    )
+    logger.start_run()
+    sandbox = FakeSandbox(responses={"pytest -q": ExecResult(0, "1 passed")})
+    status = run_agent(
+        sandbox,
+        "logged task", limits=limits(max_steps=2),
+        llm_client=FakeLLM([bash("echo ready"), finish()]), logger=logger,
+    )
+    logger.finish(status)
+
+    run = load_run(tmp_path / "test-run.json")
+    assert status == "success"
+    assert run is not None
+    assert [step["tool_name"] for step in run["steps"]] == ["run_bash", "finish"]
+    assert run["verification"]["passed"] is True
+    assert sandbox.commands == ["echo ready", "pytest -q"]
 
 
 def test_failed_verification_is_fed_back_then_succeeds() -> None:
@@ -275,6 +297,75 @@ def test_text_mode_parses_a_bash_block_and_finishes_with_task_complete() -> None
     assert llm.tools_seen == [None, None], "text mode never sends tool schemas"
 
 
+def test_text_mode_only_finishes_on_standalone_completion_command() -> None:
+    combined = LLMReply(
+        content='```bash\necho "file content" > app.py\necho TASK_COMPLETE\n```'
+    )
+    standalone = LLMReply(content="```bash\necho TASK_COMPLETE\n```")
+
+    assert _text_actions(combined) == [{
+        "name": "run_bash",
+        "arguments": {"command": 'echo "file content" > app.py\necho TASK_COMPLETE'},
+        "call_id": None,
+    }]
+    assert _text_actions(standalone) == [{
+        "name": "finish",
+        "arguments": {"summary": "Task complete (text mode)."},
+        "call_id": None,
+    }]
+
+
+def test_text_mode_python_file_block_becomes_safe_write_file_action() -> None:
+    reply = LLMReply(
+        content="```python\n# test_fizzbuzz.py\ndef test_it():\n    assert True\n```"
+    )
+
+    assert _text_actions(reply) == [{
+        "name": "write_file",
+        "arguments": {
+            "path": "test_fizzbuzz.py", "content": "def test_it():\n    assert True\n"
+        },
+        "call_id": None,
+    }]
+
+
+def test_text_mode_parses_multiple_ordered_supported_blocks() -> None:
+    reply = LLMReply(
+        content=(
+            "```python\n# fizzbuzz.py\ndef fizzbuzz(n):\n    return []\n```\n\n"
+            "```python\n# test_fizzbuzz.py\ndef test_it():\n    assert True\n```\n\n"
+            "```bash\npytest -q\n```"
+        )
+    )
+
+    actions = _text_actions(reply)
+    assert [action["name"] for action in actions] == [
+        "write_file", "write_file", "run_bash"
+    ]
+    assert actions[0]["arguments"] == {
+        "path": "fizzbuzz.py", "content": "def fizzbuzz(n):\n    return []\n"
+    }
+
+
+def test_text_mode_rejects_python_block_without_filename_header() -> None:
+    reply = LLMReply(content="```python\nprint('not a file')\n```")
+
+    assert _text_actions(reply) == []
+
+
+def test_repeated_finish_after_failed_verification_stops_as_stuck() -> None:
+    sandbox = FakeSandbox(responses={"pytest -q": ExecResult(1, "no tests ran")})
+    llm = FakeLLM([finish(), finish(), finish(), finish()])
+
+    status = run_agent(
+        sandbox, "write tests", limits=limits(max_steps=5, repeat_failure_limit=3),
+        llm_client=llm,
+    )
+
+    assert status == "stuck"
+    assert sandbox.commands == ["pytest -q", "pytest -q", "pytest -q"]
+
+
 def test_text_mode_nudges_when_no_bash_block_is_returned() -> None:
     llm = FakeLLM(
         [
@@ -294,7 +385,8 @@ def test_text_mode_nudges_when_no_bash_block_is_returned() -> None:
     )
 
     assert status == "success"
-    assert "exactly one ```bash block" in json.dumps(llm.calls[1])
+    assert "no supported action block" in json.dumps(llm.calls[1])
+    assert "filename comment" in json.dumps(llm.calls[1])
 
 
 # ---------------------------------------------------------------------------

@@ -1,2 +1,274 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>AutoCoder UI</style><style>*{box-sizing:border-box;margin:0;padding:0}body{font:system-ui sans-serif;background:#fafafa;color:#1a1a1a;min-height:100vh}.c{max-width:1200px;margin:0 auto;padding:20px}.n{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:10px}h1{font-size:1.2rem}.t{padding:8px 16px;background:#0066cc;color:white;border:none;border-radius:4px;cursor:pointer;font-size:0.85rem}.t.a{background:#0055aa}.t:not(.a){background:#e0e0e0;color:#1a1a1a;border-radius:4px}.cnt{display:none}.cnt.a{display:block}.card{background:#fff;border:1px solid #e0e0e0;border-radius:8px;padding:20px;margin-bottom:20px}.st{font-size:1rem;font-weight:600;margin-bottom:15px;color:#666}.sb{border-radius:4px;font-size:0.75rem;font-weight:600;text-transform:uppercase}.sb-s{background:#4caf50;color:white}.sb-e{background:#f44336;color:white}.sb-r{background:#ff9800;color:white}.sb-i{background:#666;color:#fff}input,select{width:100%;padding:8px;border:1px solid #e0e0e0;border-radius:4px;background:#fff;color:#1a1a1a}.input{width:200px}.ki{width:100px}button{padding:8px 16px;background:#0066cc;color:white;border:none;border-radius:4px;cursor:pointer;font-size:0.875rem}.bd{background:#ccc;cursor:not-allowed}.m{font-family:monospace;font-size:0.85rem}.l{padding:2px 4px;border-radius:3px;margin:2px 0}.e{color:#666}.at{color:#0066cc}.tn{color:#0066cc}.to{color:#333;margin-top:2px;display:block}.rf{border-top:1px solid #e0e0e0;padding-top:10px;margin-top:10px}.es{color:#666}a{color:#0066cc;text-decoration:none}a:hover{text-decoration:underline}.sse-log{height:200px;overflow-y:auto;padding:10px;background:#f5f5f5;border:1px solid #ddd;border-radius:4px;font-family:monospace;font-size:0.75rem}.e{color:#666}</style></head><body><div class="c"><div class="n"><h1>AutoCoder</h1><button class="t a" onclick="s('runs')">Runs</button><button class="t" onclick="s('new')">New run</button><button class="t" onclick="s('bench')">Benchmark</button></div><div id="tab-runs" class="cnt a"><div class="card"><div class="st">Run History</div><div id="runsList" class="m"><div class="e">No runs found</div></div></div><div class="card"><div class="st">Replay Timeline</div><div id="replayView" class="m"><div class="e">Select a run to replay</div></div></div></div><div id="tab-new" class="cnt"><div class="card"><div class="st">Start Run</div><div id="healthStatus" style="margin-bottom:10px;font-size:0.8rem"></div><form id="rf"><input id="ti" placeholder="Task" required><select id="ms"><option value="gemini-1.5-flash">gemini-1.5-flash</option></select><input type="number" id="mxs" value="10" min="1" placeholder="Max steps"><button type="submit" id="rb">Run</button><button type="button" id="sb" disabled>Stop</button></form><div id="rs"></div></div></div><div id="tab-benchmark" class="cnt"><div class="card"><div class="st">Benchmark</div><div id="bd" class="m"><div class="e">Loading...</div></div></div></div></div>
-<script>const B='http://127.0.0.1:8000';let t=null;S=null;cR=null;document.addEventListener('DOMContentLoaded',()=>{const up=new URLSearchParams(window.location.search);const sp=up.get('token');if(sp){t=sp;document.querySelectorAll('.t').forEach(n=>n.classList.add('a'));checkH();loadRuns()}else{document.getElementById('sseLog').innerHTML='<p class="e">No token. Open http://127.0.0.1:8000/?token=YOUR_TOKEN</p>'}});function showTab(n){document.querySelectorAll('.cnt').forEach(c=>c.classList.remove('a'));document.querySelectorAll('.t').forEach(n=>n.classList.remove('a'));document.getElementById('tab-'+n).classList.add('a');event.target.classList.add('a')}async function checkH(){try{const r=await fetch('/api/health',{headers:{'X-Token':t}});const d=await r.json();const ds=document.getElementById('healthStatus');if(!d.ok){ds.innerHTML='<span class="sb sb-e">Docker/Key missing</span>'}else{ds.innerHTML=d.docker?'<span class="sb sb-s">Ready</span>':'<span class="sb sb-e">Docker not available</span>';document.getElementById('rb').disabled=!d.docker||!d.key_set}}catch(e){document.getElementById('healthStatus').innerHTML='<span class="sb sb-e">Cannot connect</span>';document.getElementById('rb').disabled=true}}async function loadRuns(){try{const r=await fetch('/api/runs',{headers:{'X-Token':t}});const runs=await r.json();const l=document.getElementById('runsList');if(runs.runs.length===0){l.innerHTML='<div class="e">No runs found</div>';return;}l.innerHTML=runs.runs.map(r=>'<div style="margin:8px 0;padding:8px;border-radius:4px;background:var(--c)"><div>Run <span class="at">'+r.run_id+'</span>: '+r.task.substring(0,20)+(r.task.length>20?'...':'')+'</div><div style="font-size:0.75rem;color:var(--m);">Status: '+r.status+' | Steps: '+r.steps+' | Time: '+r.time+'s | Models: '+r.models_used.join(',')+'</div><button class="t" style="font-size:0.7rem;padding:4px 8px;margin-top:4px;" onclick="replayRun(\''+r.run_id+'\')">Replay</button></div>').join('')}catch(e){console.error('Failed:',e)}}async function startRun(){const ti=document.getElementById('ti').value.trim();const ms=Number(document.getElementById('mxs').value);const m=document.getElementById('ms').value;if(!ti)return alert('Task required');try{const r=await fetch('/api/run',{method:'POST',headers:{'Content-Type':'application/json','X-Token':t},body:JSON.stringify({task:ti,model:m,check:ms})});const d=await r.json();if(r.status===409)return alert('Already running');if(r.status!==200)return alert('Error: '+ (d.detail||'Unknown'));cR=d.run_id;document.getElementById('rs').innerHTML='<span class="sb sb-r">Running...</span>';startSSE(cR)}catch(e){alert('Error: '+e.message)}}function stopRun(){if(!cR)return;fetch(`/api/run/${cR}/stop`,{method:'POST',headers:{'X-Token':t}}).then(()=>{document.getElementById('rs').innerHTML='<span class="sb sb-i">Stopped</span>';SSElog('Stopped by user');socketClose()}})function startSSE(rid){socketClose();cR=rid;const es=new EventSource(`/api/stream/${rid}?token=${t}`);S=es;es.onopen=()=>SSElog('SSE opened');es.onmessage=e=>{const d=JSON.parse(e.data);renderStep(d);if(d.type==='run_finished'){const sc=d.status==='success'?'sb sb-s':d.status==='max_steps'?'sb sb-e':'sb sb-e';SSElog('<div class="rf"><span class='+sc+'>'+d.status.toUpperCase()+'</span></div>')}};es.onerror=e=>{SSElog('SSE error, reconnecting...');setTimeout(()=>startSSE(rid),2000)}}function socketClose(){if(S){S.close();S=null}}function SSElog(m){const l=document.getElementById('sseLog');const p=document.createElement('p');p.className='l es';p.innerHTML=msg;l.insertBefore(p,l.firstChild)}function renderStep(d){const l=document.getElementById('sseLog');const p=document.createElement('p');p.className='l at';let h='';if(d.type==='step'){h='<span class="step-num">Step '+d.step_num+'</span>';if(d.model_reply){h+='Model: <span title=\"'+d.model_reply.substring(0,20)+'">...</span> '}if(d.tool_name){h+='<span class="tn">Tool: '+d.tool_name+'</span> '}if(d.tool_output){h+='<span>Output: '+d.tool_output+'</span>'}if(d.duration!==undefined){h+='<span>Duration: '+d.duration+'s</span> '}if(d.tokens!==undefined){h+='<span>Tokens: '+d.tokens+'</span> '}}else if(d.type==='run_finished'){h='<div class="rf"><span class="'+(d.status==='success'?'sb sb-s':'sb sb-e')+'">'+d.status.toUpperCase()+'</span></div>'}p.innerHTML=h;l.insertBefore(p,l.firstChild)}document.getElementById('rf').addEventListener('submit',e=>{e.preventDefault();startRun()});document.getElementById('sb').addEventListener('click',stopRun)}</script>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AutoCoder</title>
+  <style>
+    :root { color-scheme: light; font: 16px system-ui, sans-serif; color: #172033; background: #f4f6fa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { background: #18243b; color: white; padding: 18px max(20px, calc((100% - 1080px) / 2)); }
+    h1 { margin: 0 0 12px; font-size: 1.35rem; }
+    nav { display: flex; gap: 8px; }
+    button, input, select { font: inherit; }
+    button { border: 0; border-radius: 6px; padding: 9px 14px; cursor: pointer; background: #e8edf6; color: #172033; }
+    button.primary { background: #2165d5; color: white; }
+    button.danger { background: #b8323b; color: white; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    nav button { background: transparent; color: #dce6f7; }
+    nav button[aria-selected="true"] { background: #2c3b57; color: white; }
+    main { max-width: 1080px; margin: 22px auto; padding: 0 20px; }
+    section[hidden] { display: none; }
+    .card { background: white; border: 1px solid #dce2ec; border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+    h2 { font-size: 1.05rem; margin: 0 0 14px; }
+    .muted { color: #65718a; }
+    .status { padding: 10px 12px; border-radius: 6px; background: #eef3fa; margin: 10px 0; }
+    .status.error { background: #fff0f0; color: #8c2028; }
+    .status.good { background: #eaf8ef; color: #176536; }
+    form { display: grid; gap: 12px; }
+    label { display: grid; gap: 5px; font-weight: 600; }
+    input, select { width: 100%; padding: 9px 10px; border: 1px solid #cbd3e0; border-radius: 6px; background: white; color: inherit; }
+    .row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .run-row, .step { border-top: 1px solid #e5e9f0; padding: 12px 0; }
+    .run-row:first-child, .step:first-child { border-top: 0; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7fb; border-radius: 6px; padding: 10px; max-height: 240px; overflow: auto; }
+    .steps { max-height: 560px; overflow: auto; }
+    @media (min-width: 700px) { form { grid-template-columns: minmax(0, 1fr) minmax(220px, 2fr) 140px; } form label:first-child, form label.check-command, form .row { grid-column: 1 / -1; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AutoCoder</h1>
+    <nav aria-label="Main tabs">
+      <button type="button" data-tab="runs" aria-selected="true">Runs</button>
+      <button type="button" data-tab="new" aria-selected="false">New run</button>
+      <button type="button" data-tab="benchmark" aria-selected="false">Benchmark</button>
+    </nav>
+  </header>
+  <main>
+    <div id="page-status" class="status" role="status">Connecting to the local agent…</div>
+    <section id="tab-runs">
+      <div class="card"><h2>Run history</h2><div id="runs-list" class="muted">Loading runs…</div></div>
+      <div class="card"><h2>Replay</h2><div id="replay" class="muted">Choose a run to see its steps.</div></div>
+    </section>
+    <section id="tab-new" hidden>
+      <div class="card">
+        <h2>Start a run</h2>
+        <p id="health" class="muted">Checking Docker and model availability…</p>
+        <form id="run-form">
+          <label>Task<textarea id="task" rows="4" maxlength="2000" required placeholder="Describe the coding task"></textarea></label>
+          <label>Model<select id="model"></select></label>
+          <label>Max steps<input id="max-steps" type="number" min="1" max="100" value="20"></label>
+          <label class="check-command">Verification command<input id="check-command" type="text" maxlength="500" value="pytest -q" placeholder="pytest -q"></label>
+          <div class="row"><button id="start" class="primary" type="submit">Run</button><button id="stop" class="danger" type="button" disabled>Stop</button></div>
+        </form>
+        <div id="run-status" class="status" hidden></div>
+      </div>
+      <div class="card"><h2>Live run</h2><div id="live-steps" class="steps muted">No active run.</div></div>
+    </section>
+    <section id="tab-benchmark" hidden>
+      <div class="card">
+        <h2>Run benchmark</h2>
+        <p class="muted">Runs the selected benchmark tasks in fresh Docker sandboxes using the selected model.</p>
+        <div class="row" style="margin-top:12px">
+          <label>Task count<select id="benchmark-limit"><option value="1">1 task</option><option value="3" selected>3 tasks</option><option value="5">5 tasks</option><option value="15">All 15 tasks</option></select></label>
+          <label>Difficulty<select id="benchmark-difficulty"><option value="">All difficulties</option><option value="easy">Easy</option><option value="medium">Medium</option><option value="bugfix">Bug fix</option></select></label>
+          <button id="benchmark-start" class="primary" type="button">Start benchmark</button>
+        </div>
+        <div id="benchmark-status" class="status" hidden></div>
+        <pre id="benchmark-output" hidden></pre>
+      </div>
+      <div class="card"><h2>Benchmark results</h2><div id="benchmark-list" class="muted">Loading results…</div></div>
+    </section>
+  </main>
+  <script>
+    const token = new URLSearchParams(location.search).get('token');
+    let activeRun = null;
+    let stream = null;
+    let benchmarkPoll = null;
+    const byId = id => document.getElementById(id);
+
+    async function api(path, options = {}) {
+      const headers = new Headers(options.headers || {});
+      if (token) headers.set('X-Token', token);
+      if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+      const response = await fetch(path, { ...options, headers });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+      return payload;
+    }
+
+    function showStatus(node, message, kind = '') {
+      node.textContent = message;
+      node.className = `status ${kind}`.trim();
+      node.hidden = false;
+    }
+
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text !== undefined) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function selectTab(name) {
+      document.querySelectorAll('main section').forEach(section => { section.hidden = section.id !== `tab-${name}`; });
+      document.querySelectorAll('nav button').forEach(button => button.setAttribute('aria-selected', String(button.dataset.tab === name)));
+      if (name === 'runs') loadRuns();
+      if (name === 'benchmark') loadBenchmark();
+    }
+
+    async function loadHealth() {
+      try {
+        const health = await api('/api/health');
+        const models = health.models?.length ? health.models : [health.model].filter(Boolean);
+        byId('model').replaceChildren(...models.map(name => { const option = element('option', name); option.value = name; return option; }));
+        const modelOk = health.provider === 'ollama' ? health.ollama_reachable : health.key_set;
+        const ready = health.docker && modelOk;
+        showStatus(byId('page-status'), `${health.provider} · Docker ${health.docker ? 'ready' : 'unavailable'} · model ${modelOk ? 'ready' : 'unavailable'}`, ready ? 'good' : 'error');
+        byId('health').textContent = `Provider: ${health.provider}. Docker: ${health.docker ? 'ready' : 'unavailable'}. Model endpoint: ${modelOk ? 'ready' : 'unavailable'}.`;
+        byId('start').disabled = !ready;
+      } catch (error) {
+        showStatus(byId('page-status'), error.message, 'error');
+        byId('health').textContent = error.message;
+        byId('start').disabled = true;
+      }
+    }
+
+    async function loadRuns() {
+      const list = byId('runs-list');
+      try {
+        const data = await api('/api/runs');
+        list.replaceChildren();
+        if (!data.runs.length) { list.textContent = 'No runs found.'; return; }
+        for (const run of data.runs) {
+          const row = element('div', undefined, 'run-row');
+          row.append(element('strong', `${run.task || '(untitled task)'} · ${run.status}`));
+          row.append(element('div', `${run.run_id} · ${run.steps} steps · ${run.time}s · ${(run.models_used || []).join(', ')}`, 'muted'));
+          const button = element('button', 'Replay');
+          button.type = 'button'; button.addEventListener('click', () => replayRun(run.run_id));
+          row.append(button); list.append(row);
+        }
+      } catch (error) { list.textContent = error.message; }
+    }
+
+    async function replayRun(runId) {
+      const pane = byId('replay'); pane.replaceChildren(element('p', `Run ${runId}`, 'muted'));
+      try {
+        const log = await api(`/api/runs/${encodeURIComponent(runId)}`);
+        pane.replaceChildren(element('p', `${log.final_status || log.status} · ${log.totals?.steps || 0} steps`));
+        for (const step of log.steps || []) {
+          const block = element('article', undefined, 'step');
+          block.append(element('strong', `Step ${step.step_num}: ${step.tool_name || 'no action'}`));
+          if (step.model_reply) block.append(element('pre', step.model_reply));
+          if (step.tool_output) block.append(element('pre', step.tool_output));
+          pane.append(block);
+        }
+        if (log.verification) pane.append(element('p', `Verification: ${log.verification.passed ? 'passed' : 'failed'} (${log.verification.command})`));
+      } catch (error) { pane.append(element('p', error.message, 'status error')); }
+    }
+
+    function renderStep(data) {
+      const list = byId('live-steps');
+      if (list.classList.contains('muted')) { list.replaceChildren(); list.classList.remove('muted'); }
+      const block = element('article', undefined, 'step');
+      block.append(element('strong', `Step ${data.step_num}: ${data.tool_name || 'no action'}`));
+      if (data.model_reply) block.append(element('pre', data.model_reply));
+      if (data.tool_output) block.append(element('pre', data.tool_output));
+      list.append(block);
+    }
+
+    function renderVerification(data) {
+      const list = byId('live-steps');
+      if (list.classList.contains('muted')) { list.replaceChildren(); list.classList.remove('muted'); }
+      const block = element('article', undefined, 'step');
+      block.append(element('strong', `Verification ${data.passed ? 'passed' : 'failed'}: ${data.command || '(no command)'}`));
+      if (data.exit_code !== null && data.exit_code !== undefined) block.append(element('div', `Exit code: ${data.exit_code}`, 'muted'));
+      if (data.output) block.append(element('pre', data.output));
+      list.append(block);
+    }
+
+    function watchRun(runId) {
+      if (stream) stream.close();
+      activeRun = runId; byId('stop').disabled = false;
+      byId('live-steps').replaceChildren(); byId('live-steps').classList.remove('muted');
+      showStatus(byId('run-status'), `Run ${runId} is starting.`);
+      stream = new EventSource(`/api/stream/${encodeURIComponent(runId)}?token=${encodeURIComponent(token || '')}`);
+      stream.onmessage = event => {
+        const data = JSON.parse(event.data);
+        if (data.type === 'step') renderStep(data);
+        if (data.type === 'verification') renderVerification(data);
+        if (data.type === 'run_finished') {
+          showStatus(byId('run-status'), `Run finished: ${data.status}`, data.status === 'success' ? 'good' : 'error');
+          byId('stop').disabled = true; activeRun = null; stream.close(); stream = null; loadRuns();
+        }
+      };
+      stream.onerror = () => showStatus(byId('run-status'), 'Live connection lost; the run may still be running.', 'error');
+    }
+
+    byId('run-form').addEventListener('submit', async event => {
+      event.preventDefault(); byId('start').disabled = true;
+      try {
+        const result = await api('/api/run', { method: 'POST', body: JSON.stringify({ task: byId('task').value.trim(), model: byId('model').value || null, max_steps: Number(byId('max-steps').value), check: byId('check-command').value.trim() || null }) });
+        watchRun(result.run_id);
+      } catch (error) { showStatus(byId('run-status'), error.message, 'error'); }
+      finally { byId('start').disabled = false; }
+    });
+
+    byId('stop').addEventListener('click', async () => {
+      if (!activeRun) return;
+      try { await api(`/api/run/${encodeURIComponent(activeRun)}/stop`, { method: 'POST' }); showStatus(byId('run-status'), 'Stop requested.'); }
+      catch (error) { showStatus(byId('run-status'), error.message, 'error'); }
+    });
+
+    async function loadBenchmark() {
+      const list = byId('benchmark-list');
+      try {
+        const data = await api('/api/benchmark'); list.replaceChildren();
+        const state = data.benchmark || {};
+        byId('benchmark-start').disabled = Boolean(state.running);
+        byId('benchmark-start').textContent = state.running ? 'Benchmark running…' : 'Start benchmark';
+        if (state.started_at) showStatus(byId('benchmark-status'), state.running ? `Running ${state.difficulty || ''} benchmark with ${state.model || 'configured model'}…` : `Benchmark finished with exit code ${state.exit_code}.`, state.running ? '' : state.exit_code === 0 ? 'good' : 'error');
+        else byId('benchmark-status').hidden = true;
+        const output = byId('benchmark-output');
+        output.textContent = state.output || '';
+        output.hidden = !state.output;
+        if (!data.files.length) { list.textContent = 'No benchmark results yet. Start a benchmark above to create results.'; }
+        else {
+          for (const file of data.files) {
+            const row = element('div', undefined, 'run-row');
+            row.append(element('strong', `${file.task || file.name} · ${file.status || 'unknown'}`));
+            row.append(element('div', `${file.difficulty || '—'} · ${file.model || '—'} · ${file.duration_seconds ?? '—'}s · ${file.modified}`, 'muted'));
+            if (file.error) row.append(element('pre', file.error));
+            list.append(row);
+          }
+        }
+        if (state.running && !benchmarkPoll) benchmarkPoll = setInterval(loadBenchmark, 1500);
+        if (!state.running && benchmarkPoll) { clearInterval(benchmarkPoll); benchmarkPoll = null; }
+      } catch (error) { list.textContent = error.message; }
+    }
+
+    byId('benchmark-start').addEventListener('click', async () => {
+      byId('benchmark-start').disabled = true;
+      try {
+        await api('/api/benchmark/run', { method: 'POST', body: JSON.stringify({
+          limit: Number(byId('benchmark-limit').value),
+          difficulty: byId('benchmark-difficulty').value || null,
+          model: byId('model').value || null,
+        }) });
+        await loadBenchmark();
+      } catch (error) {
+        showStatus(byId('benchmark-status'), error.message, 'error');
+        byId('benchmark-start').disabled = false;
+      }
+    });
+
+    document.querySelectorAll('nav button').forEach(button => button.addEventListener('click', () => selectTab(button.dataset.tab)));
+    if (!token) {
+      showStatus(byId('page-status'), 'Open the one-time token URL printed when the server starts.', 'error');
+      byId('start').disabled = true;
+    } else { loadHealth(); loadRuns(); }
+  </script>
+</body>
+</html>

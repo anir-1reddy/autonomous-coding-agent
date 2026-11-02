@@ -10,7 +10,9 @@ import sys
 from dataclasses import replace
 
 from agent.config import ConfigError, load_config
+from agent.display import print_run_plain, display_run
 from agent.llm import LLMClient
+from agent.logger import Logger, load_run, redact_run_log
 from agent.sandbox import Sandbox, SandboxError, cleanup, new_run_id
 
 
@@ -82,6 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
     replay_parser.add_argument(
         "run_path",
         metavar="PATH",
+        nargs="?",
         default=None,
         help="Path to the run log file (runs/<run_id>.json)",
     )
@@ -113,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "run":
             return handle_run(args)
+        if args.command == "replay":
+            return handle_replay(args)
     except SandboxError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -146,6 +151,18 @@ def handle_run(args: argparse.Namespace) -> int:
     )
 
     task = " ".join(args.task)
+    logger = Logger(
+        task,
+        {"provider": config.profile, "model": llm_config.model},
+        runs_dir=config.sandbox.runs_root,
+        run_id=sandbox.run_id,
+    )
+    logger.start_run(
+        task,
+        config={"provider": config.profile, "model": llm_config.model,
+                "base_url": llm_config.base_url},
+        model=llm_config.model,
+    )
     print(f"[agent] task: {task}")
     print(f"[agent] run id: {sandbox.run_id}")
     print(f"[agent] model: {llm_config.model}")
@@ -155,6 +172,7 @@ def handle_run(args: argparse.Namespace) -> int:
         sandbox.start()
     except SandboxError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        logger.finish("error", str(exc))
         return 1
 
     status = "error"
@@ -168,6 +186,7 @@ def handle_run(args: argparse.Namespace) -> int:
             repo_path=args.repo,
             limits=limits,
             llm_client=LLMClient(llm_config),
+            logger=logger,
         )
     except KeyboardInterrupt:
         status = "interrupted"
@@ -177,6 +196,7 @@ def handle_run(args: argparse.Namespace) -> int:
             sandbox.stop()
         except SandboxError as exc:
             print(f"warning: could not stop sandbox: {exc}", file=sys.stderr)
+        logger.finish(status)
 
     print(f"\n[agent] finished with status: {status}")
     print(f"[agent] workspace kept at: {sandbox.workspace}")
@@ -215,24 +235,11 @@ def handle_replay(args: argparse.Namespace) -> int:
         print("  - File has zero steps or is still running")
         return 1
 
-    # Redact any remaining secrets
+    # Redact any remaining secrets before display
     log = redact_run_log(log)
 
     plain = getattr(args, "plain", False)
-
-    if plain:
-        print_run_plain(log)
-    else:
-        try:
-            from rich.console import Console
-            from rich.panel import Panel
-            from rich.text import Text
-            console = Console()
-            print_run_rich(log, console)
-        except ImportError:
-            print("rich not installed, falling back to plain text:")
-            print_run_plain(log)
-
+    display_run(log, plain=plain)
     return 0
 
 

@@ -92,5 +92,27 @@ def test_config_public_no_secrets() -> None:
             pytest.fail(f"Potential key leak in public config: {kp}")
 
 
+def test_ollama_profile_uses_local_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ollama opts into text mode, longer context, and local timeout settings."""
+    for name in (
+        "AGENT_BASE_URL", "AGENT_MODEL", "AGENT_REQUEST_TIMEOUT",
+        "AGENT_MAX_RETRIES", "AGENT_MIN_CALL_INTERVAL", "AGENT_TEXT_MODE",
+        "AGENT_API_KEY_ENV", "AGENT_MAX_SECONDS", "AGENT_MAX_HISTORY_CHARS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENT_PROFILE", "ollama")
+
+    cfg = load_config(use_dotenv=False)
+
+    assert cfg.llm.base_url == "http://localhost:11434/v1"
+    assert cfg.llm.models == ("qwen2.5-coder:7b",)
+    assert cfg.llm.request_timeout == 300.0
+    assert cfg.llm.max_retries == 0
+    assert cfg.llm.min_call_interval == 0.0
+    assert cfg.text_mode is True
+    assert cfg.limits.max_seconds == 1800.0
+    assert cfg.limits.max_history_chars == 24000
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

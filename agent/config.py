@@ -281,6 +281,12 @@ def load_config(*, use_dotenv: bool = True) -> Config:
 
     # --- LLM settings ------------------------------------------------------
     llm_defaults = dict(getattr(user, "LLM", {}))
+    for key in (
+        "temperature", "max_tokens", "request_timeout", "max_retries",
+        "retry_base_delay", "retry_max_delay", "min_call_interval",
+    ):
+        if key in profile:
+            llm_defaults[key] = profile[key]
     # Priority: env override > config.py MODEL > profile fallback list.
     raw_models = (
         os.environ.get("AGENT_MODEL", "").strip()
@@ -319,6 +325,7 @@ def load_config(*, use_dotenv: bool = True) -> Config:
 
     # --- limits ------------------------------------------------------------
     limit_defaults = dict(getattr(user, "LIMITS", {}))
+    limit_defaults.update(profile.get("limits", {}))
     limits = LimitsConfig(
         max_steps=_env_int("AGENT_MAX_STEPS", int(limit_defaults.get("max_steps", 20))),
         max_seconds=_env_float(
@@ -373,7 +380,10 @@ def load_config(*, use_dotenv: bool = True) -> Config:
         container_prefix=_env_str("AGENT_CONTAINER_PREFIX", "agent-sandbox"),
     )
 
-    text_mode = _env_bool("AGENT_TEXT_MODE", bool(getattr(user, "TEXT_MODE", False)))
+    text_mode = _env_bool(
+        "AGENT_TEXT_MODE",
+        bool(profile.get("text_mode", getattr(user, "TEXT_MODE", False))),
+    )
 
     config = Config(
         profile=profile_name,
